@@ -2,63 +2,73 @@
 
 void injectAutoLoginJS(QWebEngineView *webView, Configuration *config) {
     QString js = QString(R"(
-        function fillCredentialsAndLogin() {
-            var usernameField = document.querySelector('#username');
-            var passwordField = document.querySelector('#password');
-            var loginButton = document.querySelector('.login-form__connect-button');
+        (function () {
+            if (window.qioskAutoLogin) return;
+            window.qioskAutoLogin = true;
 
-            if (usernameField) {
-                usernameField.value = '%1';
-            }
-            if (passwordField) {
-                passwordField.value = '%2';
+            // Loxone web UI 17+ uses data-testid, older versions id/class.
+            const USERNAME = '[data-testid="wi-username"] input, #username';
+            const PASSWORD = '[data-testid="wi-password"] input, #password';
+            const BUTTON = '[data-testid="wi-connect"] button, .login-form__connect-button';
+
+            // Limits so that a rejected password cannot hammer the Miniserver.
+            const MAX_ATTEMPTS = 3;
+            const RETRY_DELAY_MS = 30000;
+            const FORM_GONE_RESET_MS = 60000;
+
+            let attempts = 0;
+            let pending = false;
+            let goneTimer = null;
+
+            function setValue(input, value) {
+                // React ignores a plain "input.value = x", it needs the native setter and an input event.
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
             }
 
-            if (loginButton) {
-                tryClickButton(loginButton);
-            }
-        }
-
-        function tryClickButton(button, attempts = 0) {
-            if (attempts >= 10) {  // Max 10 attempts (50 seconds)
-                console.log('Failed to click login button after multiple attempts');
-                return;
+            // A form kept hidden in the DOM counts as not present.
+            function findVisible(selector) {
+                return Array.from(document.querySelectorAll(selector)).find((el) => el.getClientRects().length > 0);
             }
 
-            if (!button.disabled && button.offsetParent !== null) {
-                button.click();
-            } else {
-                // Button is not clickable yet, retry after a delay
-                setTimeout(() => tryClickButton(button, attempts + 1), 5000);  // Retry every 5 seconds
-            }
-        }
-
-        function observeDocument() {
-            var observer = new MutationObserver(function(mutations) {
-                mutations.forEach(function(mutation) {
-                    if (mutation.type === 'childList') {
-                        fillCredentialsAndLogin();
+            function login() {
+                const username = findVisible(USERNAME);
+                const password = findVisible(PASSWORD);
+                if (!username || !password) {
+                    if (attempts > 0 && goneTimer === null) {
+                        goneTimer = setTimeout(() => { attempts = 0; goneTimer = null; }, FORM_GONE_RESET_MS);
                     }
-                });
-            });
+                    return;
+                }
+                clearTimeout(goneTimer);
+                goneTimer = null;
+                if (pending || attempts >= MAX_ATTEMPTS) return;
 
-            var config = { childList: true, subtree: true };
-            observer.observe(document.body, config);
-        }
+                pending = true;
+                setValue(username, '%1');
+                setValue(password, '%2');
 
-        document.fonts.ready.then(function () {
-          document.body.style.visibility = 'visible';
-        });
-        document.body.style.visibility = 'hidden';
+                // Give the UI a moment to enable the button.
+                setTimeout(() => {
+                    const button = findVisible(BUTTON);
+                    if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true') {
+                        attempts++;
+                        console.log('qiosk autologin: submitting, attempt ' + attempts);
+                        button.click();
+                        setTimeout(() => { pending = false; login(); }, RETRY_DELAY_MS);
+                    } else {
+                        console.log('qiosk autologin: login button not ready');
+                        setTimeout(() => { pending = false; login(); }, 5000);
+                    }
+                }, 1000);
+            }
 
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', observeDocument);
-        } else {
-            observeDocument();
-        }
-
-        // Initial fill and login attempt in case elements are already present
-        fillCredentialsAndLogin();
+            new MutationObserver(login).observe(document.body, { childList: true, subtree: true, attributes: true });
+            document.fonts.ready.then(() => { document.body.style.visibility = 'visible'; });
+            document.body.style.visibility = 'hidden';
+            login();
+        })();
     )").arg(config->getAutologinUsername(), config->getAutologinPassword());
 
     webView->page()->runJavaScript(js);
